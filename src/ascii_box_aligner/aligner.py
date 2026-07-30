@@ -10,23 +10,23 @@ Algorithm (high level)
     *innermost first*.
 4.  For each box, in post-order:
 
-    a.  Walk every content line and compute the **required visual right
-        column** based on the rightmost *meaningful* content. "Meaningful"
-        excludes spaces and stretchable horizontal arrows (``─``/``═``/``━``)
-        because those can be trimmed or extended to fit. Children's
-        already-aligned right columns count as meaningful content for the
-        parent.
-    b.  Take ``new_right_col = max(original_right_col, required_right_col)``.
-        Box widths only widen when content actually overflows; otherwise the
-        top border's original width is preserved.
-    c.  Redraw the top and bottom border *within this box's column range*
-        (preserving any junction characters like ``┬``/``┴``/``┼`` from the
-        original border that fall inside the new range).
-    d.  Rewrite each content line so the right border ``│`` (or the
-        appropriate divider character) lands exactly at ``new_right_col``.
-        Divider rows like ``├──...──┤`` are redrawn like a horizontal
-        border, while ordinary content rows have their trailing whitespace
-        or stretchable dashes adjusted.
+    a.  Locate the **outer right wall** on each content row (not merely the
+        ``│`` nearest the nominal right edge):
+
+        - exclude anchors inside children *and* side-by-side siblings
+        - ignore anchors under trailing callouts (``← …``)
+        - leaf **table** rows (many pure ``│`` cells) use the rightmost
+          remaining wall so overflowing table bodies force a correct width
+
+    b.  Compute required right from meaningful content; clamp with:
+
+        - parent right wall (child must not outrun parent before parent grows)
+        - right-hand sibling left edge (side-by-side non-overlap)
+
+    c.  Redraw top/bottom borders; when growing into free gap, consume only
+        elastic suffix cells so siblings/callouts keep their columns.
+
+    d.  Realign content rows so the outer wall lands on the solved column.
 
 5.  Glue the modified lines back together.
 
@@ -171,6 +171,17 @@ def _align_box(state: _AlignState, box: Box) -> None:
     required = _clamp_required_with_interior_wall_modal(
         state, box, original_right, required
     )
+
+    # Nesting / sibling caps (test 4):
+    # - A child must not grow past its parent's *current* right wall. The
+    #   parent is aligned later and will expand if needed; allowing the child
+    #   to run past the parent wall lets it swallow side-by-side cousins.
+    # - A box must not grow into a right-hand sibling's column range.
+    if box.parent is not None:
+        required = min(required, box.parent.right_col)
+        for sib in box.parent.children:
+            if sib is not box and sib.left_col > box.left_col:
+                required = min(required, sib.left_col - 2)
 
     box.right_col = required
     state.new_right[id(box)] = required
@@ -337,7 +348,9 @@ def _required_right_col_for_line(
     )
     if rightmost is None:
         return None
-    return rightmost + _PADDING + 1
+    # Table rows stay flush (``│总价│``); ordinary text keeps one pad cell.
+    pad = 0 if (not box.children and _line_looks_like_table(line, box.left_col)) else _PADDING
+    return rightmost + pad + 1
 
 
 def _rightmost_content_visual_col(
@@ -377,14 +390,20 @@ def _find_box_right_border_str_idx(
 ) -> int | None:
     """Locate the string index of the right-border character for ``box``.
 
-    The strategy: scan all ``│``/``┤``/etc. characters in the line, skip any
-    whose visual column falls inside an already-processed *child* box's range
-    (those belong to children), and pick the one whose visual column is
-    nearest to ``box.right_col``. If no such character exists, return the
-    *rightmost* border character that is to the right of the box's left
-    border.
+    Strategy:
+      1. Collect right-edge anchors; skip those inside a *child* range
+         (inclusive — a child's ``┐`` is not the parent's wall).
+      2. Skip anchors inside a *side-by-side sibling* that vertically
+         overlaps this box (test 4). Stacked siblings (same columns, different
+         rows) are NOT excluded — they share a column range but not a row.
+      3. Drop anchors at/after a trailing callout (``← …``).
+      4. **Leaf table rows** (many pure ``│`` strokes, no child boxes): use
+         the rightmost remaining anchor so overflowing table cells force a
+         correct outer wall (test 8).
+      5. Otherwise pick the anchor nearest ``box.right_col``.
     """
     child_ranges = _child_visual_ranges(box, state)
+    sibling_ranges = _side_by_side_sibling_ranges(box)
 
     border_positions: list[tuple[int, int]] = []  # (vis_col, str_idx)
     vis = 0
@@ -396,19 +415,62 @@ def _find_box_right_border_str_idx(
     if not border_positions:
         return None
 
+    # Trailing callout: ignore anchors under/after ``←``.
+    callout_vis: int | None = None
+    vis = 0
+    for ch in line:
+        if ch in {"←", "⬅"}:
+            callout_vis = vis
+            break
+        vis += char_visual_width(ch)
+
     candidates: list[tuple[int, int]] = []
     for v, s in border_positions:
         if v <= box.left_col:
             continue
         if any(lo <= v <= hi for lo, hi in child_ranges):
             continue
+        if any(lo <= v <= hi for lo, hi in sibling_ranges):
+            continue
+        if callout_vis is not None and v >= callout_vis:
+            continue
         candidates.append((v, s))
 
     if not candidates:
         return None
 
-    best = min(candidates, key=lambda x: abs(x[0] - box.right_col))
-    return best[1]
+    if not box.children and _line_looks_like_table(line, box.left_col):
+        return max(candidates, key=lambda x: x[0])[1]
+
+    return min(candidates, key=lambda x: abs(x[0] - box.right_col))[1]
+
+
+def _side_by_side_sibling_ranges(box: Box) -> list[tuple[int, int]]:
+    """Ranges of siblings that share rows and sit to the right of ``box``."""
+    if box.parent is None:
+        return []
+    out: list[tuple[int, int]] = []
+    for s in box.parent.children:
+        if s is box:
+            continue
+        # Vertical overlap?
+        if s.bottom_line < box.top_line or box.bottom_line < s.top_line:
+            continue
+        # Strictly to the right (side-by-side), not stacked.
+        if s.left_col > box.left_col:
+            out.append((s.left_col, s.right_col))
+    return out
+
+
+def _line_looks_like_table(line: str, left_col: int) -> bool:
+    """True when ``line`` has many pure verticals (table cells), not tree bullets."""
+    pure = 0
+    vis = 0
+    for ch in line:
+        if ch in VERTICAL_CHARS and vis > left_col:
+            pure += 1
+        vis += char_visual_width(ch)
+    return pure >= 4
 
 
 def _child_visual_ranges(box: Box, state: _AlignState) -> list[tuple[int, int]]:
@@ -529,10 +591,13 @@ def _redraw_horizontal_border(
         line, left_vis, original_right, right_corner_set
     )
     trailing_vis = max(right_vis + 1, old_right_vis + 1)
+    # Only strip leftover *horizontal* / right-corner junk from our own
+    # border. Never skip left-corners — those often begin a sibling box on
+    # the same row (test 4).
     trailing_vis = _skip_visual_border_junk(
         line,
         trailing_vis,
-        HORIZONTAL_CHARS | left_corner_set | right_corner_set,
+        HORIZONTAL_CHARS | right_corner_set,
     )
     suffix_start = visual_to_str_index(line, trailing_vis)
     suffix = line[suffix_start:] if suffix_start <= len(line) else ""
@@ -672,6 +737,10 @@ def _realign_content_line(line: str, box: Box, state: _AlignState) -> str:
 
     target_vis = box.right_col
     right_str_idx = _find_box_right_border_str_idx(line, box, state)
+    # Without a wall anchor we cannot safely rewrite the row — doing so
+    # would drop everything after content (including side-by-side siblings).
+    if right_str_idx is None:
+        return line
 
     content_end_vis = _find_content_end_visual(
         line, box, state, before_str_idx=right_str_idx
@@ -706,12 +775,19 @@ def _realign_content_line(line: str, box: Box, state: _AlignState) -> str:
 
     filler = _build_elastic_filler(elastic_segment, horizontal_char, needed_cells)
 
-    # Anything after the current right border is content that lives "after"
-    # this box on the same line (e.g. a sibling box's territory). Preserve it.
+    # Anything after the old right border lives "after" this box (gap,
+    # sibling, or ``←`` callout). When growing into free space, consume only
+    # leading elastic cells of that suffix so the gap is not double-counted;
+    # never eat callouts or box-drawing characters.
     if right_str_idx is None:
         trailing = ""
     else:
+        old_wall_vis = str_index_to_visual(line, right_str_idx)
         trailing = line[right_str_idx + 1 :]
+        if target_vis > old_wall_vis:
+            trailing = _consume_elastic_prefix(
+                trailing, target_vis - old_wall_vis
+            )
 
     new_line = (
         line[:keep_until_str_idx]
@@ -723,6 +799,24 @@ def _realign_content_line(line: str, box: Box, state: _AlignState) -> str:
     new_line = _ensure_left_border(new_line, box)
 
     return new_line.rstrip() if not trailing.strip() else new_line
+
+
+def _consume_elastic_prefix(segment: str, cells: int) -> str:
+    """Drop up to ``cells`` leading spaces/horizontals; keep callout tails."""
+    if cells <= 0 or not segment:
+        return segment
+    stripped = segment.lstrip(" ")
+    if stripped and stripped[0] in {"←", "⬅"}:
+        return segment
+    vis = 0
+    i = 0
+    while i < len(segment) and vis < cells:
+        ch = segment[i]
+        if ch != " " and ch not in HORIZONTAL_CHARS:
+            break
+        vis += char_visual_width(ch)
+        i += 1
+    return segment[i:]
 
 
 def _detect_horizontal_in_segment(segment: str) -> str | None:
